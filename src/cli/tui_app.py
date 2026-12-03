@@ -1,190 +1,157 @@
-"""Interactive btop-style Fullscreen TUI Application powered by Textual.
+"""btop-style fullscreen TUI for stockimgtrend (Textual).
 
-Features true btop aesthetics:
-- Live process animations (braille spinners, frequency wave bars, pulsating indicators).
-- 100% keyboard-driven UI (no clumsy desktop block buttons).
-- Modular neon borders and real-time telemetry gauges.
-- Shortcuts:
-  [a]: Auto Discovery
-  [k]: Ketik Keyword (sleek modal prompt)
-  [g]: Gen Nanobanana Master Prompt
-  [h]: Riwayat SQLite (keyboard-navigated viewer)
-  [c]: Clear Log
-  [q]: Quit
+The screen answers two questions first: will this theme sell (¹ vonis tema)
+and where is the market heading (² tren pasar). Everything else is secondary.
+
+Keys:
+  a  Auto Discovery          k  Ketik keyword        g  Generate Nanobanana
+  h  Riwayat SQLite          y  Salin 50 tag         p  Salin master prompt
+  l  Tampilkan/sembunyikan log                       c  Clear log      q  Keluar
 """
 
-import os
-import sys
 import json
-import itertools
+import os
+import time
 from datetime import datetime
-from pathlib import Path
-from typing import Optional, Dict, Any, List
+from typing import Any, Dict, List, Optional
 
+from rich.markup import escape
 from textual import work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Container, Horizontal, Vertical, VerticalScroll
+from textual.containers import Container, Horizontal, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import (
-    Header,
-    Footer,
-    Static,
-    Input,
-    DataTable,
-    RichLog,
-    Label
-)
-from rich.text import Text
+from textual.widgets import DataTable, Footer, Input, Label, RichLog, Sparkline, Static
 
 from src.pipelines.trend_pipeline import TrendPipeline
 from src.utils.db import list_recent_researches, update_buyer_panel
+from src.utils.scoring import theme_verdict
 
-# Animation frame sets for btop-style telemetry
-BRAILLE_SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
-BRAILLE_WAVE = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"]
-AUDIO_WAVE = [" ▂▃", "▂▃▄", "▃▄▅", "▄▅▆", "▅▆▇", "▆▇█", "▇█▇", "█▇▆", "▇▆▅", "▆▅▄", "▅▄▃", "▄▃▂", "▃▂ "]
+SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+VERDICT_STYLE = {
+    "LAYAK": ("#22c55e", "✔"),
+    "PERTIMBANGKAN": ("#eab308", "◆"),
+    "HINDARI": ("#ef4444", "✖"),
+}
+STAGE_LABEL = {
+    "GTRENDS": "Google Trends", "TAVILY": "Tavily market intel", "ADOBESTOCK": "Adobe Stock supply",
+    "PLATFORM_TRENDS": "Shutterstock/Pinterest", "SYNTHESIS": "Creative brief",
+    "REASONING_AUDIT": "Audit DeepSeek", "BUYER_PANEL": "Buyer panel 10 persona",
+    "EXPORT": "Export laporan", "DATABASE": "Simpan SQLite", "GTRENDS_SCAN": "Scan tren live",
+    "ART_DIRECTOR_CONCEPT": "Art Director memilih tema", "DISCOVERY_EVAL": "Evaluasi kandidat",
+    "NANOBANANA_START": "Nanobanana prompt", "ART_DIRECTOR_AUDIT": "Audit Art Director",
+}
 
 
-# --- MODAL SCREEN: SLEEK KEYWORD INPUT DIALOG ---
+def meter(value: Optional[float], width: int = 20) -> str:
+    """btop-style meter: filled cells coloured by threshold, empty cells dim."""
+    if value is None:
+        return f"[#334155]{'■' * width}[/] [dim]n/a[/]"
+    v = max(0.0, min(100.0, float(value)))
+    filled = round(v / 100 * width)
+    color = "#22c55e" if v >= 65 else "#eab308" if v >= 45 else "#ef4444"
+    return f"[{color}]{'■' * filled}[/][#1e293b]{'■' * (width - filled)}[/] [bold]{v:.0f}[/]"
+
+
+def short_growth(gt: Dict[str, Any]) -> str:
+    growth = str(gt.get("growth_percentage", ""))
+    if gt.get("data_quality") != "normalized_index" or growth.startswith("UNVERIFIED") or not growth:
+        return "n/a"
+    return growth.split()[0]
+
+
+def compact_count(n: int) -> str:
+    return f"{n / 1_000_000:.1f}M" if n >= 1_000_000 else f"{n / 1000:.0f}k" if n >= 1000 else str(n)
+
+
+def result_from_record(record: Dict[str, Any]) -> Dict[str, Any]:
+    """Rebuild a pipeline result from a SQLite history row."""
+    try:
+        result = json.loads(record.get("raw_json") or "{}")
+    except json.JSONDecodeError:
+        result = {}
+    result.setdefault("topic", record.get("keyword", "—"))
+    result.setdefault("scoring", {"total_score": record.get("total_score", 0)})
+    result["db_id"] = record.get("id")
+    if not result.get("nanobanana_master") and record.get("nanobanana_prompt"):
+        try:
+            result["nanobanana_master"] = json.loads(record["nanobanana_prompt"])
+        except json.JSONDecodeError:
+            pass
+    return result
+
+
+# --- MODAL: KEYWORD INPUT ---
 class KeywordModal(ModalScreen[Optional[str]]):
-    """Pure keyboard-driven minimal dialog for entering a custom target keyword."""
-
-    BINDINGS = [
-        Binding("escape", "dismiss_modal", "Batal", priority=True),
-    ]
+    BINDINGS = [Binding("escape", "dismiss_modal", "Batal", priority=True)]
 
     DEFAULT_CSS = """
-    KeywordModal {
-        align: center middle;
-        background: rgba(0, 0, 0, 0.7);
-    }
+    KeywordModal { align: center middle; background: rgba(0, 0, 0, 0.7); }
     #modal-container {
-        width: 68;
-        height: auto;
-        border: round #00f0ff;
-        background: #111827;
-        padding: 1 2;
+        width: 70; height: auto; padding: 1 2;
+        border: round #38bdf8; border-title-color: #38bdf8; border-title-style: bold;
+        background: #0b1118;
     }
-    #modal-title {
-        text-align: center;
-        text-style: bold;
-        color: #00f0ff;
-        margin-bottom: 1;
-    }
-    #keyword-input {
-        background: #1f2937;
-        border: tall #374151;
-        color: #ffffff;
-        margin-bottom: 1;
-    }
-    #modal-footer {
-        text-align: center;
-        color: #9ca3af;
-        text-style: italic;
-    }
+    #keyword-input { background: #111a24; border: tall #1e293b; margin-bottom: 1; }
+    #modal-footer { text-align: center; color: #64748b; }
     """
 
     def compose(self) -> ComposeResult:
-        with Container(id="modal-container"):
-            yield Label("┌─ 🎯 INPUT TARGET KEYWORD ─────────────────────────────────┐", id="modal-title")
-            yield Input(
-                placeholder="Ketik topik visual... (misal: bio architecture urban, agritech robot)",
-                id="keyword-input"
-            )
-            yield Static("[bold cyan][Enter][/] Mulai Analisis  •  [bold red][Esc][/] Batal", id="modal-footer")
+        with Container(id="modal-container") as box:
+            box.border_title = "keyword target"
+            yield Input(placeholder="misal: cozy christmas dinner table, solar farm drone", id="keyword-input")
+            yield Static("[bold #38bdf8]enter[/] mulai riset   [bold #ef4444]esc[/] batal", id="modal-footer")
 
     def on_mount(self) -> None:
         self.query_one("#keyword-input", Input).focus()
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
-        val = event.value.strip()
-        self.dismiss(val if val else None)
+        self.dismiss(event.value.strip() or None)
 
     def action_dismiss_modal(self) -> None:
         self.dismiss(None)
 
 
-# --- MODAL SCREEN: KEYBOARD-DRIVEN SQLITE HISTORY VIEWER ---
+# --- MODAL: SQLITE HISTORY ---
 class HistoryModal(ModalScreen[Optional[Dict[str, Any]]]):
-    """Pure keyboard-driven viewer displaying research records stored in SQLite."""
-
     BINDINGS = [
         Binding("escape", "dismiss_modal", "Tutup", priority=True),
         Binding("q", "dismiss_modal", "Tutup", priority=True),
-        Binding("enter", "select_record", "Review Buyer", priority=True),
+        Binding("enter", "select_record", "Buyer review", priority=True),
     ]
 
     DEFAULT_CSS = """
-    HistoryModal {
-        align: center middle;
-        background: rgba(0, 0, 0, 0.75);
-    }
+    HistoryModal { align: center middle; background: rgba(0, 0, 0, 0.75); }
     #history-box {
-        width: 90%;
-        height: 82%;
-        border: round #a855f7;
-        background: #0f141c;
-        padding: 1 2;
+        width: 90%; height: 82%; padding: 0 1;
+        border: round #a78bfa; border-title-color: #a78bfa; border-title-style: bold;
+        border-subtitle-color: #64748b; background: #0b1118;
     }
-    #history-title {
-        text-align: center;
-        text-style: bold;
-        color: #c084fc;
-        margin-bottom: 1;
-    }
-    #history-table {
-        height: 1fr;
-        background: #090d13;
-        border: solid #27272a;
-    }
-    #history-footer {
-        text-align: center;
-        color: #a1a1aa;
-        margin-top: 1;
-    }
+    #history-table { height: 1fr; }
     """
 
     def compose(self) -> ComposeResult:
-        with Container(id="history-box"):
-            yield Label("┌─ 📚 RIWAYAT RISET STOCK IMAGE (SQLite: data/stockimgtrend.db) ─┐", id="history-title")
+        with Container(id="history-box") as box:
+            box.border_title = "riwayat riset · data/stockimgtrend.db"
+            box.border_subtitle = "↑↓ pilih · enter buyer review ulang · esc tutup"
             yield DataTable(id="history-table")
-            yield Static(
-                "[bold cyan][↑ / ↓][/] Navigasi Baris  •  [bold yellow][Enter / Esc / q][/] Tutup Viewer",
-                id="history-footer"
-            )
 
     def on_mount(self) -> None:
         table = self.query_one("#history-table", DataTable)
         table.cursor_type = "row"
-        table.add_columns("ID", "Keyword", "Total Skor", "Rekomendasi", "Aset Indeks", "Nanobanana", "Buyer Signal", "Waktu Riset")
-        
-        self.records = list_recent_researches(limit=35)
+        table.add_columns("ID", "Keyword", "Skor", "Vonis", "Aset", "Prompt", "Waktu")
+        self.records = list_recent_researches(limit=50)
         for r in self.records:
-            nano = "✔ Siap" if r.get("nanobanana_prompt") else "—"
-            try:
-                buyer_panel = json.loads(r.get("raw_json") or "{}").get("buyer_panel", {})
-                verdict = buyer_panel.get("panel_verdict", "") if buyer_panel else ""
-                signal_labels = {
-                    "STRONG_BUYER_SIGNAL": "STRONG",
-                    "SELECTIVE_BUYER_SIGNAL": "SELECTIVE",
-                    "WEAK_BUYER_SIGNAL": "WEAK",
-                    "NO_SIGNAL": "NO SIGNAL",
-                }
-                buyer = signal_labels.get(verdict, "REVIEW")
-                if buyer_panel and buyer_panel.get("buyer_count"):
-                    buyer = f"{buyer} {buyer_panel.get('buyer_count')}/10"
-            except json.JSONDecodeError:
-                buyer = "Review"
+            label = theme_verdict(result_from_record(r))["label"]
+            color = VERDICT_STYLE[label][0]
             table.add_row(
                 str(r.get("id", "")),
-                str(r.get("keyword", "")),
-                f"{r.get('total_score', 0):.1f}",
-                str(r.get("recommendation", "")),
-                f"{r.get('indexed_assets', 0):,}",
-                nano,
-                buyer,
-                str(r.get("created_at", ""))[:16]
+                escape(str(r.get("keyword", ""))),
+                f"{r.get('total_score', 0) or 0:.1f}",
+                f"[{color}]{label}[/]",
+                f"{r.get('indexed_assets', 0) or 0:,}",
+                "✔" if r.get("nanobanana_prompt") else "—",
+                str(r.get("created_at", ""))[:16],
             )
         table.focus()
 
@@ -197,667 +164,381 @@ class HistoryModal(ModalScreen[Optional[Dict[str, Any]]]):
             self.dismiss(self.records[table.cursor_row])
 
 
-# --- MAIN FULLSCREEN TUI APPLICATION ---
+# --- MAIN APP ---
 class StockImgTrendApp(App):
-    """Fullscreen btop-style Stock Image Trend Research & Nanobanana Studio TUI."""
-
     TITLE = "stockimgtrend"
-    SUB_TITLE = "btop Visual Intelligence & Nanobanana Studio"
 
     BINDINGS = [
-        Binding("a", "auto_discovery", "Auto Discovery", priority=True),
-        Binding("k", "input_keyword", "Ketik Keyword", priority=True),
-        Binding("g", "generate_nanobanana", "Gen Nanobanana", priority=True),
-        Binding("h", "show_history", "Riwayat (DB)", priority=True),
-        Binding("c", "clear_log", "Clear Log"),
+        Binding("a", "auto_discovery", "Auto", priority=True),
+        Binding("k", "input_keyword", "Keyword", priority=True),
+        Binding("g", "generate_nanobanana", "Nanobanana", priority=True),
+        Binding("h", "show_history", "Riwayat", priority=True),
+        Binding("y", "copy_tags", "Salin tag"),
+        Binding("p", "copy_prompt", "Salin prompt"),
+        Binding("l", "toggle_log", "Log"),
+        Binding("c", "clear_log", "Clear log", show=False),
         Binding("q", "quit", "Keluar", priority=True),
         Binding("ctrl+c", "quit", "Quit", show=False, priority=True),
     ]
 
     CSS = """
-    /* Bloomberg-inspired surface: dense, calm, and information-first. */
-    Screen {
-        background: #050b14;
-        color: #cbd5e1;
+    Screen { background: #07090d; color: #cbd5e1; }
+    .box {
+        border: round #334155; background: #07090d; padding: 0 1;
+        border-title-style: bold; border-subtitle-color: #475569;
     }
-    Header {
-        background: #071321;
-        color: #67e8f9;
-        height: 1;
-    }
-    Footer {
-        background: #071321;
-        color: #94a3b8;
-    }
-    #top-status-bar {
-        height: 2;
-        background: #0a1726;
-        border-bottom: solid #164e63;
-        padding: 0 1;
-        content-align: left middle;
-        text-overflow: ellipsis;
-    }
-    #body-container {
-        height: 1fr;
-        width: 100%;
-    }
-    #left-pane, #right-pane {
-        width: 50%;
-        min-width: 0;
-        height: 100%;
-        padding: 0 1;
-        scrollbar-color: #155e75;
-        scrollbar-background: #071321;
-        overflow-x: hidden;
-    }
-    #left-pane {
-        border-right: solid #1e3a5f;
-    }
-    .column-scroll {
-        height: 1fr;
-        overflow-y: auto;
-        scrollbar-color: #155e75;
-    }
-    .section-heading {
-        height: 1;
-        color: #67e8f9;
-        text-style: bold;
-        padding: 0 1;
-        background: #0b1b2b;
-    }
-    .section-heading.market { color: #86efac; }
-    .section-heading.signal { color: #fbbf24; }
-    .section-heading.ai { color: #c4b5fd; }
-    .terminal-panel {
-        background: #081421;
-        border: solid #1e4866;
-        padding: 0 1;
-        margin-bottom: 1;
-        height: auto;
-        min-width: 0;
-    }
-    .compact-row {
-        width: 100%;
-        height: auto;
-        min-width: 0;
-        overflow-x: hidden;
-    }
-    .compact-row > .terminal-panel {
-        width: 1fr;
-        min-width: 0;
-        margin-right: 1;
-        margin-bottom: 1;
-    }
-    .compact-row > .terminal-panel:last-child { margin-right: 0; }
-    .metric-panel { min-height: 6; }
-    .compact-row > .rank-panel { width: 2fr; }
-    .compact-row > .keyword-panel { width: 1fr; }
-    .status-panel { min-height: 5; }
-    .terminal-panel.compact { border-left: solid #0891b2; }
-    .terminal-panel.positive { border-left: solid #16a34a; }
-    .terminal-panel.warning { border-left: solid #d97706; }
-    .terminal-panel.ai-panel { border-left: solid #8b5cf6; }
-    .metric-copy { height: auto; min-height: 3; }
-    #matrix-table {
-        height: 8;
-        min-height: 6;
-        background: #06101b;
-        border: solid #155e75;
-        margin-bottom: 1;
-    }
-    #activity-log {
-        height: 1fr;
-        min-height: 10;
-        background: #030811;
-        border: solid #1e3a5f;
-        padding: 0 1;
-        scrollbar-color: #0e7490;
-    }
-    #research-feed-panel {
-        height: 1fr;
-        min-height: 20;
-    }
-    #prompt-display {
-        height: 12;
-        min-height: 8;
-        overflow-y: auto;
-        color: #e2e8f0;
-    }
-    #generation-history, #pipeline-status, #agent-activity {
-        min-height: 3;
-    }
-    #studio-status { min-height: 2; color: #c4b5fd; }
-    .io-label {
-        width: 5;
-        min-width: 5;
-        height: 2;
-        content-align: left middle;
-        color: #64748b;
-        text-style: dim;
-    }
-    .io-graph {
-        height: 2;
-        content-align: right middle;
-        width: 1fr;
-        color: #67e8f9;
-        background: #030b14;
-        padding: 0;
-        margin: 0;
-        text-style: dim;
-        text-align: right;
-        overflow-x: hidden;
-    }
-    #studio-download { color: #86efac; }
-    .io-row { height: 2; width: 100%; }
-    .io-state {
-        width: 8;
-        min-width: 8;
-        height: 2;
-        content-align: right middle;
-        text-align: right;
-        color: #64748b;
-        text-style: dim;
-    }
-    #studio-queue { color: #fbbf24; min-height: 2; }
-    DataTable { background: #06101b; color: #cbd5e1; }
-    DataTable > .datatable--header { background: #0e2a3c; color: #67e8f9; }
+    #topbar { height: 1; background: #0f172a; padding: 0 1; }
+    #topbar-left { width: 1fr; }
+    #topbar-right { width: auto; color: #64748b; }
+    #row-top { height: 14; }
+    #verdict-box { width: 1fr; border: round #22c55e; border-title-color: #22c55e; }
+    #trend-box { width: 1fr; border: round #38bdf8; border-title-color: #38bdf8; }
+    #trend-spark { height: 3; margin: 0 0 1 0; }
+    #trend-spark > .sparkline--min-color { color: #1e3a5f; }
+    #trend-spark > .sparkline--max-color { color: #38bdf8; }
+    #row-bottom { height: 1fr; }
+    #rank-box { width: 60; border: round #eab308; border-title-color: #eab308; }
+    #ranking { height: 1fr; background: #07090d; }
+    #prompt-box { width: 1fr; border: round #a78bfa; border-title-color: #a78bfa; }
+    #log-box { height: 10; border: round #64748b; border-title-color: #94a3b8; display: none; }
+    #log-box.visible { display: block; }
+    #activity-log { background: #07090d; }
+    DataTable > .datatable--header { background: #0f172a; color: #eab308; text-style: bold; }
+    DataTable > .datatable--cursor { background: #1e293b; }
+    Footer { background: #0f172a; }
     """
 
     def __init__(self, pipeline: TrendPipeline, initial_keyword: Optional[str] = None):
         super().__init__()
         self.pipeline = pipeline
         self.initial_keyword = initial_keyword
+        self.results: List[Dict[str, Any]] = []
         self.active_result: Optional[Dict[str, Any]] = None
         self.is_busy = False
         self.current_stage = "IDLE"
         self.current_keyword = initial_keyword or "—"
-        self.anim_tick = 0
-        self.ranking_has_placeholder = False
+        self.busy_since = 0.0
+        self.tick = 0
 
     def compose(self) -> ComposeResult:
-        yield Header(show_clock=True)
-        # Top Live Telemetry Bar
-        yield Static(id="top-status-bar")
-
-        with Horizontal(id="body-container"):
-            with VerticalScroll(id="left-pane", classes="column-scroll"):
-                yield Static("MARKET INTEL  /  LIVE", classes="section-heading market")
-                with Horizontal(classes="compact-row metric-row"):
-                    with Container(classes="terminal-panel positive metric-panel", id="card-gt"):
-                        yield Static("TREND MOMENTUM", classes="section-heading", id="lbl-gt")
-                        yield Static("Menunggu perintah riset...", classes="metric-copy", id="content-gt")
-                    with Container(classes="terminal-panel compact metric-panel", id="card-tav"):
-                        yield Static("MARKET DEMAND", classes="section-heading", id="lbl-tav")
-                        yield Static("Menunggu perintah riset...", classes="metric-copy", id="content-tav")
-                    with Container(classes="terminal-panel warning metric-panel", id="card-stock"):
-                        yield Static("SUPPLY GAP", classes="section-heading", id="lbl-stock")
-                        yield Static("Menunggu perintah riset...", classes="metric-copy", id="content-stock")
-                with Horizontal(classes="compact-row insight-row"):
-                    with Container(classes="terminal-panel compact rank-panel"):
-                        yield Static("OPPORTUNITY RANKING", classes="section-heading signal")
-                        yield DataTable(id="matrix-table")
-                    with Container(classes="terminal-panel compact keyword-panel"):
-                        yield Static("TRENDING KEYWORDS", classes="section-heading")
-                        yield Static("Rising queries akan tampil setelah riset dimulai.", id="trending-keywords")
-                with Container(classes="terminal-panel warning"):
-                    yield Static("MARKET SIGNALS", classes="section-heading signal")
-                    yield Static("[dim]Cloud-only research guard: active[/]", id="market-signals")
-                with Horizontal(classes="compact-row status-row"):
-                    with Container(classes="terminal-panel ai-panel status-panel"):
-                        yield Static("GENERATION STATUS", classes="section-heading ai")
-                        yield Static("[yellow]IDLE[/]  ·  awaiting creative brief", id="generation-status")
-                    with Container(classes="terminal-panel ai-panel status-panel"):
-                        yield Static("AGENT ACTIVITY", classes="section-heading ai")
-                        yield Static("Pipeline agents standing by.", id="agent-activity")
-                with Horizontal(classes="compact-row status-row"):
-                    with Container(classes="terminal-panel ai-panel status-panel"):
-                        yield Static("GENERATION HISTORY", classes="section-heading ai")
-                        yield Static("Recent Nanobanana generations appear after completion.", id="generation-history")
-                    with Container(classes="terminal-panel ai-panel status-panel"):
-                        yield Static("AI PIPELINE STATUS", classes="section-heading ai")
-                        yield Static("[green]●[/] Trends  [green]●[/] Tavily  [green]●[/] Synthesis  [green]●[/] Export", id="pipeline-status")
-                with Container(classes="terminal-panel ai-panel"):
-                    yield Static("PROMPT WORKSPACE", classes="section-heading ai")
-                    yield Static(
-                        "[dim]Belum ada prompt aktif. Hasil prompt master, negative prompt, audit, dan tags akan tampil di sini.[/]",
-                        id="prompt-display"
-                    )
-
-            with VerticalScroll(id="right-pane", classes="column-scroll"):
-                yield Static("AI WORKSTATION  /  CONTROL", classes="section-heading ai")
-                with Container(classes="terminal-panel ai-panel"):
-                    yield Static("MODEL I/O TELEMETRY", classes="section-heading ai", id="lbl-nano")
-                    yield Static("[dim]stream monitor · local pipeline telemetry[/]", id="studio-status")
-                    with Horizontal(classes="io-row"):
-                        yield Static("UP", classes="io-label")
-                        yield Static("", classes="io-graph", id="studio-upload")
-                        yield Static("IDLE", classes="io-state", id="studio-upload-state")
-                    with Horizontal(classes="io-row"):
-                        yield Static("DOWN", classes="io-label")
-                        yield Static("", classes="io-graph", id="studio-download")
-                        yield Static("IDLE", classes="io-state", id="studio-download-state")
-                    yield Static("QUEUE  ·  model idle", id="studio-queue")
-                with Container(classes="terminal-panel compact", id="research-feed-panel"):
-                    yield Static("RESEARCH FEED  /  PROCESS TIMELINE", classes="section-heading")
-                    yield RichLog(id="activity-log", highlight=True, markup=True, wrap=True)
-
+        with Horizontal(id="topbar"):
+            yield Static(id="topbar-left")
+            yield Static(id="topbar-right")
+        with Horizontal(id="row-top"):
+            with VerticalScroll(id="verdict-box", classes="box") as box:
+                box.border_title = "¹ vonis tema"
+                box.border_subtitle = "estimasi, bukan data penjualan"
+                yield Static(id="verdict")
+            with Container(id="trend-box", classes="box") as box:
+                box.border_title = "² tren pasar"
+                box.border_subtitle = "google trends 12 bulan"
+                yield Static(id="trend-head")
+                yield Sparkline([], id="trend-spark")
+                yield Static(id="trend-body")
+        with Horizontal(id="row-bottom"):
+            with Container(id="rank-box", classes="box") as box:
+                box.border_title = "³ ranking tema"
+                box.border_subtitle = "↑↓ pilih tema"
+                yield DataTable(id="ranking")
+            with VerticalScroll(id="prompt-box", classes="box") as box:
+                box.border_title = "⁴ nanobanana prompt & tag"
+                box.border_subtitle = "y salin tag · p salin prompt"
+                yield Static(id="prompt")
+        with Container(id="log-box", classes="box") as box:
+            box.border_title = "⁵ log"
+            yield RichLog(id="activity-log", markup=True, wrap=True)
         yield Footer()
 
     def on_mount(self) -> None:
-        table = self.query_one("#matrix-table", DataTable)
+        table = self.query_one("#ranking", DataTable)
         table.cursor_type = "row"
-        table.add_columns("TOPIC", "TR", "MK", "GAP", "SCORE", "VIEW")
-
-        # Keep the ranking useful on startup by restoring recent persisted research.
-        recent = list_recent_researches(limit=8)
-        for record in sorted(recent, key=lambda item: item.get("total_score") or 0, reverse=True):
-            self._add_opportunity_record(record)
-        if not recent:
-            table.add_row("NO RESEARCH YET", "—", "—", "—", "—", "PRESS A / K")
-            self.ranking_has_placeholder = True
-        
-        log = self.query_one("#activity-log", RichLog)
-        log.write("[bold green]✔ stockimgtrend btop TUI initialized![/]")
-        log.write("   [bold cyan][a][/] Auto Discovery   [bold cyan][k][/] Ketik Keyword   [bold yellow][g][/] Gen Nanobanana   [bold magenta][h][/] Riwayat")
-
-        # Start 100ms telemetry animation loop
-        self.set_interval(0.12, self._tick_animation)
-
+        table.add_columns("TEMA", "SKOR", "VONIS", "TREN", "SUPPLY")
+        self.results = [result_from_record(r) for r in list_recent_researches(limit=20)]
+        self._render_ranking()
+        if not self.results:
+            self._show_result(None)
+        self.set_interval(0.15, self._tick)
+        self._tick()
         if self.initial_keyword:
-            self.start_analysis_worker(self.initial_keyword)
+            self._start_analysis(self.initial_keyword)
 
-    def _tick_animation(self) -> None:
-        """btop dynamic process animation ticker."""
-        self.anim_tick += 1
-        spin = BRAILLE_SPINNER[self.anim_tick % len(BRAILLE_SPINNER)]
-        wave = BRAILLE_WAVE[self.anim_tick % len(BRAILLE_WAVE)]
-        audio = AUDIO_WAVE[self.anim_tick % len(AUDIO_WAVE)]
-
-        # Top status bar animation
+    # --- rendering ---
+    def _tick(self) -> None:
+        self.tick += 1
         if self.is_busy:
-            status_markup = (
-                f" [bold red blink]● PROCESSING[/] [bold white]{spin}[/] ─ "
-                f"Target: [bold cyan]\"{self.current_keyword}\"[/] ─ "
-                f"Stage: [bold yellow]{self.current_stage}[/] ─ "
-                f"Activity: [bold green]{audio}[/]"
+            spin = SPINNER[self.tick % len(SPINNER)]
+            elapsed = int(time.time() - self.busy_since)
+            stage = STAGE_LABEL.get(self.current_stage, self.current_stage.replace("_", " ").lower())
+            left = (
+                f"[bold #38bdf8]stockimgtrend[/]  [#eab308]{spin} RISET[/] "
+                f"[bold]{escape(self.current_keyword)}[/]  [#64748b]▸[/] {escape(stage)}  "
+                f"[#64748b]{elapsed // 60:02d}:{elapsed % 60:02d}[/]"
             )
         else:
-            status_markup = (
-                f" [bold green]● READY[/] ─ "
-                f"Target: [bold white]\"{self.current_keyword}\"[/] ─ "
-                f"Stage: [dim]IDLE[/] ─ "
-                f"Shortcuts: [bold cyan][a][/] Auto  [bold cyan][k][/] Keyword  [bold yellow][g][/] Nanobanana  [bold magenta][h][/] Riwayat"
+            left = (
+                f"[bold #38bdf8]stockimgtrend[/]  [#22c55e]● siap[/]  "
+                f"[#64748b]{len(self.results)} tema tersimpan[/]"
             )
-        self.query_one("#top-status-bar", Static).update(status_markup)
+        self.query_one("#topbar-left", Static).update(left)
+        self.query_one("#topbar-right", Static).update(datetime.now().strftime("%H:%M:%S"))
 
-        # Keep animation confined to telemetry text; panel geometry stays stable.
-        if self.is_busy:
-            self.query_one("#generation-status", Static).update(
-                f"[yellow]{spin} PROCESSING[/]  ·  [cyan]{self.current_stage}[/]  ·  activity {audio}"
+    def _render_ranking(self, select: Optional[Dict[str, Any]] = None) -> None:
+        self.results.sort(key=lambda r: float(r.get("scoring", {}).get("total_score", 0) or 0), reverse=True)
+        table = self.query_one("#ranking", DataTable)
+        table.clear()
+        if not self.results:
+            table.add_row("[dim]belum ada riset[/]", "—", "—", "—", "—")
+            return
+        for r in self.results:
+            v = theme_verdict(r)
+            color = VERDICT_STYLE[v["label"]][0]
+            gt = r.get("sources", {}).get("google_trends", {})
+            assets = int(r.get("sources", {}).get("adobe_stock_tracker", {}).get("total_results", 0) or 0)
+            table.add_row(
+                escape(str(r.get("topic", "—"))[:20]),
+                f"[{color}]{v['score']:.0f}[/]",
+                f"[{color}]{v['label'][:7]}[/]",
+                short_growth(gt),
+                compact_count(assets),
             )
-            self.query_one("#agent-activity", Static).update(
-                f"[cyan]{wave}[/] {self.current_stage}  ·  target [white]{self.current_keyword}[/]"
-            )
-        self._update_studio_telemetry()
+        rows = [i for i, r in enumerate(self.results) if r is select]
+        if rows:
+            table.move_cursor(row=rows[0])
 
-    def _update_studio_telemetry(self) -> None:
-        """Render local btop-style pipeline I/O telemetry without network calls."""
-        upload_widget = self.query_one("#studio-upload", Static)
-        download_widget = self.query_one("#studio-download", Static)
-        widget_width = min(upload_widget.size.width, download_widget.size.width)
-        # Ten-point btop log: each point represents up to 1 MB/s, with a
-        # compact fallback on very narrow terminals.
-        point_count = min(10, max(4, widget_width - 5)) if widget_width else 10
-        flow_chars = " .·∙⠂⠆⠖⠦⠴⠸⠇"
+    def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        if event.data_table.id == "ranking" and 0 <= event.cursor_row < len(self.results):
+            self._show_result(self.results[event.cursor_row])
 
-        def graph(active_points: int, phase: int) -> str:
-            """Draw a contiguous btop packet train moving right to left."""
-            if active_points <= 0:
-                return "\u00a0" * point_count
-            active_points = min(point_count, active_points)
-            # Packet intensity follows the requested sequence. The packet length
-            # grows with activity while its leading edge moves right to left.
-            glyph_by_points = {
-                1: flow_chars[1],  # .
-                2: flow_chars[5],  # ⠆
-                3: flow_chars[6],  # ⠖
-                4: flow_chars[7],  # ⠦
-                5: flow_chars[8],  # ⠴
-                6: flow_chars[9],  # ⠸
-            }
-            glyph = glyph_by_points.get(active_points, flow_chars[10])  # ⠇
-            # Regular trailing spaces are trimmed by Rich/Textual. NBSP keeps
-            # the track fixed so the packet starts at the right edge.
-            blank = "\u00a0"
-            cells = [blank] * point_count
-            # The UI ticks quickly, but the moving packet advances slowly.
-            head = point_count - 1 - (((self.anim_tick // 4) + phase) % point_count)
-            for offset in range(active_points):
-                cells[(head - offset) % point_count] = glyph
-            return "".join(cells)
-
-        if self.is_busy:
-            # Activity grows in stable steps: 2 → 3 → ... → 10 packets.
-            activity = 2 + min(8, self.anim_tick // 8)
-            upload_points = max(2, min(point_count, activity - 1))
-            download_points = min(point_count, activity)
-            state = "ACTIVE"
-        else:
-            # No fabricated traffic while idle: the track remains empty.
-            upload_points = download_points = 0
-            state = "IDLE"
-        queue = "[yellow]QUEUE[/] 1 active job" if self.is_busy else "[dim]QUEUE[/] 0 active jobs · ready"
-        self.query_one("#studio-upload", Static).update(f"[cyan]{graph(upload_points, 0)}[/]")
-        # Both streams are anchored at the right edge, then travel left.
-        self.query_one("#studio-download", Static).update(f"[green]{graph(download_points, 0)}[/]")
-        self.query_one("#studio-upload-state", Static).update(state)
-        self.query_one("#studio-download-state", Static).update(state)
-        self.query_one("#studio-queue", Static).update(queue)
-
-    def log_msg(self, msg: str):
-        log = self.query_one("#activity-log", RichLog)
-        ts = datetime.now().strftime("%H:%M:%S")
-        log.write(f"[dim]{ts}[/] {msg}")
-
-    # --- ACTION HANDLERS ---
-    def action_input_keyword(self) -> None:
-        """Shortcut [k]: Open sleek dialog to input a keyword."""
-        if self.is_busy:
-            self.notify("Sistem sedang memproses riset aktif!", severity="warning")
+    def _show_result(self, result: Optional[Dict[str, Any]]) -> None:
+        self.active_result = result
+        verdict = self.query_one("#verdict", Static)
+        head = self.query_one("#trend-head", Static)
+        spark = self.query_one("#trend-spark", Sparkline)
+        body = self.query_one("#trend-body", Static)
+        if not result:
+            verdict.update("[dim]Belum ada tema.\n\nTekan [/][bold]a[/][dim] untuk Auto Discovery atau [/][bold]k[/][dim] untuk riset keyword.[/]")
+            head.update("[dim]Grafik minat 12 bulan muncul setelah riset.[/]")
+            spark.data = []
+            spark.display = False
+            body.update("")
+            self._show_prompt(None)
             return
 
-        def handle_keyword(kw: Optional[str]):
-            if kw:
-                self.start_analysis_worker(kw)
+        v = theme_verdict(result)
+        color, icon = VERDICT_STYLE[v["label"]]
+        panel = (
+            f"[#22c55e]BUY {v['buy_now']}[/] · [#eab308]CONSIDER {v['consider']}[/] · [#ef4444]PASS {v['pass']}[/]"
+            if v["panel_available"] else "[dim]buyer panel belum tersedia[/]"
+        )
+        lines = [
+            f"[bold {color}]{icon} {v['label']}[/]  [bold]{escape(str(result.get('topic', '')))}[/]",
+            f"[#64748b]Skor     [/] {meter(v['score'])}",
+            f"[#64748b]Demand   [/] {meter(v['demand'])}",
+            f"[#64748b]Niat beli[/] {meter(v['intent'])}",
+            f"[#64748b]Panel    [/] {panel}",
+        ]
+        if v["strongest_segments"]:
+            lines.append(f"[#22c55e]✔[/] {escape(', '.join(v['strongest_segments'][:3]))}")
+        if v["risks"]:
+            lines.append(f"[#ef4444]✖[/] {escape('; '.join(v['risks'][:2]))}")
+        if v["make"]:
+            lines.append(f"[#38bdf8]→[/] {escape(v['make'])}")
+        verdict.update("\n".join(lines))
 
-        self.push_screen(KeywordModal(), handle_keyword)
+        gt = result.get("sources", {}).get("google_trends", {})
+        stock = result.get("sources", {}).get("adobe_stock_tracker", {})
+        growth = short_growth(gt)
+        g_color = "#22c55e" if growth.startswith("+") else "#ef4444" if growth.startswith("-") else "#64748b"
+        series = gt.get("series") or []
+        head.update(
+            f"[#64748b]Indeks[/] [bold]{gt.get('trend_score', 0):.0f}[/]/100   "
+            f"[#64748b]Momentum 4 mgg[/] [bold {g_color}]{growth}[/]"
+            + ("" if series else "\n[dim]grafik 12 bulan tidak ada (riset lama / Google Trends diblokir)[/]")
+        )
+        spark.data = series
+        spark.display = bool(series)
+        platform = result.get("sources", {}).get("platform_trends", {}).get("sources", {})
+        plat = "  ".join(
+            f"{'[#22c55e]●[/]' if p.get('indexed_result_count') else '[#475569]○[/]'} {name}"
+            for name, p in (("Shutterstock", platform.get("shutterstock_trends", {})),
+                            ("Pinterest", platform.get("pinterest_trends", {})))
+        )
+        body.update("\n".join([
+            f"[#64748b]Puncak   [/] [bold]{gt.get('peak_month') or 'n/a'}[/]   "
+            f"[#64748b]upload paling lambat[/] [bold #eab308]{gt.get('upload_by_month') or 'n/a'}[/]",
+            f"[#64748b]Naik     [/] {escape(' · '.join(gt.get('rising_queries', [])[:3]) or '—')}",
+            f"[#64748b]Supply   [/] ~{int(stock.get('total_results', 0) or 0):,} aset · "
+            f"{escape(str(stock.get('competition_level', 'n/a')))}",
+            f"[#64748b]Platform [/] {plat}",
+        ]))
+        self._show_prompt(result.get("nanobanana_master"))
+
+    def _show_prompt(self, nano: Optional[Dict[str, Any]]) -> None:
+        widget = self.query_one("#prompt", Static)
+        if not nano:
+            hint = "Tekan [bold]g[/] untuk meracik master prompt tema ini." if self.active_result else ""
+            widget.update(f"[dim]Belum ada prompt.[/] {hint}")
+            return
+        audit = nano.get("art_director_audit", {}) or {}
+        audit_line = (
+            f"[#a78bfa]Audit AD[/] [bold]{escape(str(audit.get('verdict_status', '—')))}[/] "
+            f"({audit.get('art_director_score', '—')}/10) · {escape(str(audit.get('commercial_sales_advice', '')))}\n\n"
+            if audit else ""
+        )
+        widget.update(
+            f"[bold #eab308]{escape(str(nano.get('theme_title', '')))}[/]\n"
+            f"[dim]{escape(str(nano.get('concept_narrative', '')))}[/]\n\n"
+            f"[#a78bfa]Prompt[/]\n{escape(str(nano.get('nanobanana_master_prompt', '')))}\n\n"
+            f"[#ef4444]Negative[/] [dim]{escape(str(nano.get('negative_prompt', '')))}[/]\n\n"
+            f"[#38bdf8]Judul[/] {escape(str(nano.get('commercial_title', '')))}\n\n"
+            f"{audit_line}"
+            f"[#22c55e]Tag[/] [dim]{escape(str(nano.get('tags_string', '')))}[/]"
+        )
+
+    def log_msg(self, msg: str) -> None:
+        self.query_one("#activity-log", RichLog).write(f"[#475569]{datetime.now():%H:%M:%S}[/] {msg}")
+
+    # --- busy state (always changed on the UI thread) ---
+    def _begin(self, keyword: str, stage: str) -> bool:
+        if self.is_busy:
+            self.notify("Tunggu proses aktif selesai.", severity="warning")
+            return False
+        self.is_busy = True
+        self.busy_since = time.time()
+        self.current_keyword = keyword
+        self.current_stage = stage
+        return True
+
+    def _end(self) -> None:
+        self.is_busy = False
+        self.current_stage = "IDLE"
+
+    def _on_progress(self, stage: str, msg: str, data: Optional[Dict[str, Any]]) -> None:
+        if not stage.endswith(("_DONE", "_SAVED", "_EXPORTED")):
+            self.current_stage = stage
+        if stage == "DISCOVERY_EVAL" and data:
+            self.current_keyword = str(data.get("current", self.current_keyword))
+        self.log_msg(f"[#38bdf8]{stage}[/] {escape(msg)}")
+
+    def _progress_cb(self):
+        return lambda stage, msg, data=None: self.call_from_thread(self._on_progress, stage, msg, data)
+
+    def _add_result(self, result: Dict[str, Any]) -> None:
+        db_id = result.get("db_id")
+        self.results = [r for r in self.results if r is not result and not (db_id and r.get("db_id") == db_id)]
+        self.results.append(result)
+        self._render_ranking(select=result)
+        self._show_result(result)
+
+    # --- actions ---
+    def action_input_keyword(self) -> None:
+        if self.is_busy:
+            self.notify("Tunggu proses aktif selesai.", severity="warning")
+            return
+        self.push_screen(KeywordModal(), lambda kw: kw and self._start_analysis(kw))
 
     def action_auto_discovery(self) -> None:
-        """Shortcut [a]: Run autonomous market discovery."""
-        if self.is_busy:
-            self.notify("Sistem sedang memproses riset aktif!", severity="warning")
-            return
-        self.start_auto_discovery_worker()
+        if self._begin("auto discovery", "GTRENDS_SCAN"):
+            self.log_msg("[bold #eab308]Auto Discovery dimulai[/]")
+            self._discovery_worker()
 
     def action_generate_nanobanana(self) -> None:
-        """Shortcut [g]: Generate Nanobanana Master Prompt for currently loaded result."""
-        if self.is_busy:
-            self.notify("Tunggu proses aktif selesai!", severity="warning")
-            return
         if not self.active_result:
-            self.notify("Belum ada data riset aktif. Tekan [a] atau [k] terlebih dahulu!", severity="warning")
+            self.notify("Pilih atau riset tema dulu (a / k).", severity="warning")
             return
-        self.start_nanobanana_worker()
+        if self._begin(str(self.active_result.get("topic", "")), "NANOBANANA_START"):
+            self._nanobanana_worker(self.active_result)
 
     def action_show_history(self) -> None:
-        """Shortcut [h]: Display SQLite database history modal."""
-        def handle_review(record: Optional[Dict[str, Any]]) -> None:
-            if record:
-                self.start_buyer_review_worker(record)
+        def handle(record: Optional[Dict[str, Any]]) -> None:
+            if record and self._begin(str(record.get("keyword", "")), "BUYER_PANEL"):
+                self._buyer_review_worker(record)
 
-        self.push_screen(HistoryModal(), handle_review)
+        self.push_screen(HistoryModal(), handle)
+
+    def action_copy_tags(self) -> None:
+        tags = ((self.active_result or {}).get("nanobanana_master") or {}).get("tags_string", "")
+        if not tags:
+            tags = ", ".join((self.active_result or {}).get("actionable_brief", {}).get("keywords", []))
+        if tags:
+            self.copy_to_clipboard(tags)
+            self.notify(f"{len(tags.split(','))} tag disalin ke clipboard.")
+        else:
+            self.notify("Belum ada tag untuk tema ini.", severity="warning")
+
+    def action_copy_prompt(self) -> None:
+        prompt = ((self.active_result or {}).get("nanobanana_master") or {}).get("nanobanana_master_prompt", "")
+        if prompt:
+            self.copy_to_clipboard(prompt)
+            self.notify("Master prompt disalin ke clipboard.")
+        else:
+            self.notify("Belum ada prompt. Tekan g dulu.", severity="warning")
+
+    def action_toggle_log(self) -> None:
+        self.query_one("#log-box").toggle_class("visible")
 
     def action_clear_log(self) -> None:
-        """Shortcut [c]: Clear activity log."""
         self.query_one("#activity-log", RichLog).clear()
 
-    # --- BACKGROUND WORKERS ---
-    def start_analysis_worker(self, keyword: str):
-        self.is_busy = True
-        self.current_keyword = keyword
-        self.current_stage = "STARTING"
-        self.log_msg(f"[bold cyan]Memulai analisis target:[/] [bold white]\"{keyword}\"[/]")
-        self.run_pipeline_worker(keyword)
+    # --- workers: every UI change goes through call_from_thread ---
+    def _start_analysis(self, keyword: str) -> None:
+        if self._begin(keyword, "GTRENDS"):
+            self.log_msg(f"[bold #38bdf8]Riset dimulai:[/] {escape(keyword)}")
+            self._analysis_worker(keyword)
 
     @work(thread=True)
-    def run_pipeline_worker(self, keyword: str):
-        def on_prog(stage: str, msg: str, data=None):
-            self.app.call_from_thread(self._handle_pipeline_progress, stage, msg, data)
-
+    def _analysis_worker(self, keyword: str) -> None:
         try:
-            res = self.pipeline.run(keyword=keyword, on_progress=on_prog, auto_export=True)
-            self.app.call_from_thread(self._handle_analysis_complete, res)
-        except Exception as e:
-            self.app.call_from_thread(self.log_msg, f"[bold red]Pipeline Error:[/] {e}")
+            result = self.pipeline.run(keyword=keyword, on_progress=self._progress_cb(), auto_export=True)
+            self.call_from_thread(self._add_result, result)
+            self.call_from_thread(self.notify, f"{keyword}: {result.get('theme_verdict', {}).get('label', '—')}")
+            # Prompt generation stays in this worker so the busy state covers it.
+            result["nanobanana_master"] = self.pipeline.generate_nanobanana_master(result, on_progress=self._progress_cb())
+            self.call_from_thread(self._show_result, result)
+        except Exception as exc:
+            self.call_from_thread(self.log_msg, f"[bold #ef4444]Pipeline error:[/] {escape(str(exc))}")
+            self.call_from_thread(self.notify, f"Riset gagal: {exc}", severity="error")
         finally:
-            self.is_busy = False
-            self.current_stage = "IDLE"
-
-    def _handle_pipeline_progress(self, stage: str, msg: str, data: Optional[Dict[str, Any]]):
-        self.current_stage = stage
-        self.log_msg(f"[bold cyan]{stage}[/]  {msg}")
-
-        if stage == "GTRENDS_DONE" and data:
-            gt_text = (
-                f"[bold green]Velocity :[/] [bold white]{data.get('trend_score', 0):.0f}%[/] "
-                f"([bold yellow]{data.get('growth_percentage', '')}[/])\n"
-                f"[bold green]Region   :[/] {data.get('region', 'Global')}\n"
-                f"[bold green]Rising   :[/] [dim]{', '.join(data.get('rising_queries', [])[:3])}[/]"
-            )
-            self.query_one("#content-gt", Static).update(gt_text)
-            self.query_one("#trending-keywords", Static).update(
-                "\n".join(f"[green]↑[/] {item}" for item in data.get("rising_queries", [])[:6]) or "No rising query returned."
-            )
-            self.log_msg(
-                f"[green]TREND SNAPSHOT[/] velocity={data.get('trend_score', 0):.0f}%  "
-                f"growth={data.get('growth_percentage', 'n/a')}  "
-                f"rising={', '.join(data.get('rising_queries', [])[:3]) or 'none'}"
-            )
-
-        elif stage == "TAVILY_DONE" and data:
-            summary = data.get("summary", "")[:130]
-            tav_text = (
-                f"[bold cyan]Market   :[/] [bold white]{data.get('tavily_score', 0):.0f}%[/] "
-                f"([bold white]{data.get('total_references', 0)} sumber industri[/])\n"
-                f"[bold cyan]Insights :[/] [dim]{summary}...[/]"
-            )
-            self.query_one("#content-tav", Static).update(tav_text)
-            self.query_one("#market-signals", Static).update(
-                f"[green]●[/] Buyer relevance [bold cyan]{data.get('tavily_score', 0):.0f}[/]/100\n"
-                f"[cyan]●[/] Industry references [bold white]{data.get('total_references', 0)}[/]\n"
-                "[green]●[/] Tavily cloud proxy active"
-            )
-            self.log_msg(
-                f"[cyan]MARKET SNAPSHOT[/] relevance={data.get('tavily_score', 0):.0f}/100  "
-                f"references={data.get('total_references', 0)}  "
-                f"summary={summary}"
-            )
-
-        elif stage == "ADOBESTOCK_DONE" and data:
-            stock_text = (
-                f"[bold magenta]Indeks Aset  :[/] [bold white]~{data.get('total_results', 0):,}[/] aset\n"
-                f"[bold magenta]Tingkat Jenuh:[/] [bold yellow]{data.get('competition_level', '')}[/]\n"
-                f"[bold magenta]Keamanan     :[/] [bold green]100% Zero Local Scraping via Tavily[/]"
-            )
-            self.query_one("#content-stock", Static).update(stock_text)
-            self.query_one("#market-signals", Static).update(
-                f"[yellow]◆[/] Supply saturation: [bold yellow]{data.get('competition_level', 'unknown')}[/]\n"
-                f"[green]●[/] Indexed assets: [bold white]~{data.get('total_results', 0):,}[/]\n"
-                "[green]●[/] Zero local scraping"
-            )
-            self.log_msg(
-                f"[yellow]SUPPLY SNAPSHOT[/] indexed=~{data.get('total_results', 0):,}  "
-                f"saturation={data.get('competition_level', 'unknown')}  "
-                "source=site-search via Tavily"
-            )
-
-        self.query_one("#pipeline-status", Static).update(
-            f"[green]●[/] Trends  [green]●[/] Tavily  [yellow]◐[/] {stage}  [dim]○[/] Export"
-        )
-
-    def _handle_analysis_complete(self, result: Dict[str, Any]):
-        self.active_result = result
-        self._add_opportunity_row(result)
-        sc = result.get("scoring", {})
-        self.query_one("#generation-history", Static).update(
-            f"[green]LATEST[/]  {result.get('topic', self.current_keyword)}\n"
-            f"Score [bold cyan]{sc.get('total_score', 0):.1f}[/]/100  ·  {sc.get('recommendation', '—')}\n"
-            f"Export [dim]{result.get('exported_file', 'pending')}[/]"
-        )
-        self.log_msg(f"[bold green]✔ Riset selesai! Laporan: {result.get('exported_file', '')}[/]")
-        self.notify(f"Analisis selesai: Skor {sc.get('total_score')}/100", title="stockimgtrend")
-        
-        # Automatically generate Nanobanana master prompt
-        self.start_nanobanana_worker()
-
-    def _add_opportunity_row(self, result: Dict[str, Any]) -> None:
-        """Render one scored research result in the compact opportunity ranking."""
-        table = self.query_one("#matrix-table", DataTable)
-        if self.ranking_has_placeholder:
-            table.clear()
-            self.ranking_has_placeholder = False
-        sc = result.get("scoring", {})
-        breakdown = sc.get("breakdown", {})
-        total = float(sc.get("total_score", 0) or 0)
-        star = "⭐ " if total >= 75 else "✨ "
-        table.add_row(
-            str(result.get("topic", result.get("keyword", "—")))[:28],
-            f"{float(breakdown.get('trend_score', 0) or 0):.1f}",
-            f"{float(breakdown.get('tavily_score', 0) or 0):.1f}",
-            f"{float(breakdown.get('stock_gap_score', 0) or 0):.1f}",
-            f"[bold green]{star}{total:.1f}[/]",
-            str(sc.get("recommendation", "—"))[:12]
-        )
-
-    def _add_opportunity_record(self, record: Dict[str, Any]) -> None:
-        """Render a persisted SQLite record in the opportunity ranking."""
-        total = float(record.get("total_score", 0) or 0)
-        star = "⭐ " if total >= 75 else "✨ "
-        self.query_one("#matrix-table", DataTable).add_row(
-            str(record.get("keyword", "—"))[:28],
-            f"{float(record.get('trend_score', 0) or 0):.1f}",
-            f"{float(record.get('market_score', 0) or 0):.1f}",
-            f"{float(record.get('stock_gap_score', 0) or 0):.1f}",
-            f"[bold green]{star}{total:.1f}[/]",
-            str(record.get("recommendation", "—"))[:12]
-        )
-
-    def _render_opportunity_rows(self, results: List[Dict[str, Any]]) -> None:
-        """Replace the ranking with the latest autonomous discovery candidates."""
-        table = self.query_one("#matrix-table", DataTable)
-        table.clear()
-        self.ranking_has_placeholder = False
-        for result in results[:3]:
-            self._add_opportunity_row(result)
+            self.call_from_thread(self._end)
 
     @work(thread=True)
-    def start_auto_discovery_worker(self):
-        self.is_busy = True
-        self.current_stage = "DISCOVERY"
-        self.app.call_from_thread(self.log_msg, "[bold yellow]🚀 Memulai Autonomous Discovery: Mengecek database & merumuskan topik 2026...[/]")
-
-        def on_prog(stage: str, msg: str, data=None):
-            self.app.call_from_thread(self._handle_pipeline_progress, stage, msg, data)
-
+    def _discovery_worker(self) -> None:
         try:
-            results = self.pipeline.autonomous_discovery(count=5, on_progress=on_prog)
+            results = self.pipeline.autonomous_discovery(count=5, on_progress=self._progress_cb())
+            for result in reversed(results):
+                self.call_from_thread(self._add_result, result)
             if results:
                 best = results[0]
-                self.active_result = best
-                self.app.call_from_thread(self._render_opportunity_rows, results)
-                self.app.call_from_thread(self.log_msg, f"[bold green]🏆 Rekomendasi Teratas: \"{best.get('topic')}\" (Skor: {best.get('scoring', {}).get('total_score')})[/]")
-                nano_data = self.pipeline.generate_nanobanana_master(best)
-                self.app.call_from_thread(self._render_nanobanana_result, nano_data)
-        except Exception as e:
-            self.app.call_from_thread(self.log_msg, f"[bold red]Discovery Error:[/] {e}")
-        finally:
-            self.is_busy = False
-            self.current_stage = "IDLE"
-
-    @work(thread=True)
-    def start_nanobanana_worker(self):
-        if not self.active_result:
-            return
-        self.is_busy = True
-        self.current_stage = "NANOBANANA"
-        self.app.call_from_thread(self.log_msg, "[bold yellow]⚡ Meracik Master Prompt Nanobanana & Tema Kuat...[/]")
-        try:
-            nano_data = self.pipeline.generate_nanobanana_master(self.active_result)
-            self.app.call_from_thread(self._render_nanobanana_result, nano_data)
-            self.app.call_from_thread(self.log_msg, "[bold green]✔ Master Prompt Nanobanana berhasil diracik dan disimpan ke SQLite![/]")
-        except Exception as e:
-            self.app.call_from_thread(self.log_msg, f"[bold red]Nanobanana Gen Error:[/] {e}")
-        finally:
-            self.is_busy = False
-            self.current_stage = "IDLE"
-
-    @work(thread=True)
-    def start_buyer_review_worker(self, record: Dict[str, Any]):
-        """Review an existing history record with the ten-buyer DeepSeek panel."""
-        if self.is_busy:
-            self.app.call_from_thread(self.notify, "Tunggu proses aktif selesai sebelum review buyer.", severity="warning")
-            return
-        try:
-            research = json.loads(record.get("raw_json") or "{}")
-        except json.JSONDecodeError:
-            research = {"topic": record.get("keyword", ""), "scoring": {}}
-        self.is_busy = True
-        self.current_keyword = research.get("topic", record.get("keyword", "—"))
-        self.current_stage = "BUYER_PANEL_HISTORY"
-        self.app.call_from_thread(self.log_msg, f"[bold yellow]Buyer review dimulai:[/] {self.current_keyword}")
-        try:
-            panel = self.pipeline.buyer_panel_agent.evaluate(research)
-            update_buyer_panel(record.get("id"), panel)
-            self.app.call_from_thread(self._render_buyer_review, panel, self.current_keyword)
+                best["nanobanana_master"] = self.pipeline.generate_nanobanana_master(best, on_progress=self._progress_cb())
+                self.call_from_thread(self._add_result, best)
         except Exception as exc:
-            self.app.call_from_thread(self.log_msg, f"[bold red]Buyer review error:[/] {exc}")
+            self.call_from_thread(self.log_msg, f"[bold #ef4444]Discovery error:[/] {escape(str(exc))}")
+            self.call_from_thread(self.notify, f"Discovery gagal: {exc}", severity="error")
         finally:
-            self.is_busy = False
-            self.current_stage = "IDLE"
+            self.call_from_thread(self._end)
 
-    def _render_buyer_review(self, panel: Dict[str, Any], topic: str) -> None:
-        count = panel.get("buyer_count", 0)
-        verdict = panel.get("panel_verdict", "UNVERIFIED")
-        self.query_one("#generation-history", Static).update(
-            f"[green]BUYER REVIEW[/]  {topic}\n"
-            f"Personas [bold cyan]{count}/10[/]  ·  verdict [bold yellow]{verdict}[/]\n"
-            f"Demand [bold cyan]{panel.get('average_demand_score', 0)}[/]  ·  intent [bold cyan]{panel.get('average_purchase_intent', 0)}[/]\n"
-            f"[dim]{panel.get('error', panel.get('panel_summary', 'Review tersimpan ke SQLite.'))}[/]"
-        )
-        self.log_msg(
-            f"[bold green]✔ Buyer review selesai:[/] {count}/10 persona · {verdict} · "
-            f"demand={panel.get('average_demand_score', 0)} intent={panel.get('average_purchase_intent', 0)}"
-        )
-        self.notify(f"Buyer review: {count}/10 persona", title="stockimgtrend")
+    @work(thread=True)
+    def _nanobanana_worker(self, result: Dict[str, Any]) -> None:
+        try:
+            result["nanobanana_master"] = self.pipeline.generate_nanobanana_master(result, on_progress=self._progress_cb())
+            self.call_from_thread(self._show_result, result)
+        except Exception as exc:
+            self.call_from_thread(self.log_msg, f"[bold #ef4444]Nanobanana error:[/] {escape(str(exc))}")
+        finally:
+            self.call_from_thread(self._end)
 
-    def _render_nanobanana_result(self, nano_data: Dict[str, Any]):
-        title = nano_data.get("theme_title", "Nanobanana Theme")
-        narrative = nano_data.get("concept_narrative", "")
-        prompt = nano_data.get("nanobanana_master_prompt", "")
-        neg = nano_data.get("negative_prompt", "")
-        stock_title = nano_data.get("commercial_title", "")
-        tags = nano_data.get("tags_string", "")
-        audit = nano_data.get("art_director_audit", {})
-
-        audit_text = ""
-        if audit:
-            verdict = audit.get("verdict_status", "APPROVED")
-            score = audit.get("art_director_score", 9.0)
-            notes = audit.get("composition_and_lighting_notes", "")
-            advice = audit.get("commercial_sales_advice", "")
-            audit_text = (
-                f"\n\n[bold bright_magenta]🎨 ART DIRECTOR AUDIT:[/] [bold green]{verdict} ({score}/10)[/]\n"
-                f"[dim]• Komposisi & Cahaya:[/] [italic cyan]{notes}[/]\n"
-                f"[dim]• Tips Penjualan:[/] [italic yellow]\"{advice}\"[/]"
-            )
-
-        rendered_text = (
-            f"[bold bright_yellow]🏆 TEMA KUAT:[/] [bold bright_white]{title}[/]\n"
-            f"[bold cyan]📖 KONSEP & NARRATIVE:[/] [italic white]{narrative}[/]\n\n"
-            f"[bold bright_green]🍌 NANOBANANA MASTER PROMPT (Siap Generate):[/]\n"
-            f"[bold white on #161b22]{prompt}[/]\n\n"
-            f"[bold bright_red]🚫 NEGATIVE PROMPT:[/] [dim red]{neg}[/]\n\n"
-            f"[bold magenta]🏷️ ADOBE STOCK TITLE:[/] [underline white]{stock_title}[/]{audit_text}\n\n"
-            f"[bold blue]📋 50 KEYWORDS SIAP COPY-PASTE:[/] [dim white]{tags}[/]"
-        )
-        self.query_one("#prompt-display", Static).update(rendered_text)
-        self.query_one("#studio-status", Static).update(
-            f"[green]● READY[/]  ·  [bold white]{title}[/]  ·  audit {audit.get('verdict_status', 'APPROVED') if audit else 'PENDING'}"
-        )
-        self.query_one("#generation-status", Static).update("[green]● COMPLETE[/]  ·  prompt saved to SQLite")
-        self.query_one("#pipeline-status", Static).update(
-            "[green]●[/] Trends  [green]●[/] Tavily  [green]●[/] Synthesis  [green]●[/] Export  [green]●[/] SQLite"
-        )
+    @work(thread=True)
+    def _buyer_review_worker(self, record: Dict[str, Any]) -> None:
+        try:
+            result = result_from_record(record)
+            result["buyer_panel"] = self.pipeline.buyer_panel_agent.evaluate(result)
+            result["theme_verdict"] = theme_verdict(result)
+            update_buyer_panel(record.get("id"), result["buyer_panel"])
+            self.call_from_thread(self._add_result, result)
+        except Exception as exc:
+            self.call_from_thread(self.log_msg, f"[bold #ef4444]Buyer review error:[/] {escape(str(exc))}")
+        finally:
+            self.call_from_thread(self._end)
 
 
 def launch_tui(keyword: Optional[str] = None):
@@ -867,10 +548,9 @@ def launch_tui(keyword: Optional[str] = None):
         openrouter_api_key=os.getenv("OPENROUTER_API_KEY"),
         openrouter_model=os.getenv("OPENROUTER_MODEL"),
         reasoning_model=os.getenv("OPENROUTER_REASONING_MODEL"),
-        output_dir="docs/reports"
+        output_dir="docs/reports",
     )
-    app = StockImgTrendApp(pipeline=pipeline, initial_keyword=keyword)
-    app.run()
+    StockImgTrendApp(pipeline=pipeline, initial_keyword=keyword).run()
 
 
 if __name__ == "__main__":

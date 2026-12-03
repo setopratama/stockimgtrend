@@ -12,6 +12,57 @@ def sanitize_filename(name: str) -> str:
     return re.sub(r"[-\s]+", "_", clean)
 
 
+SPARK_CHARS = "▁▂▃▄▅▆▇█"
+
+
+def text_sparkline(values: list) -> str:
+    """Render a numeric series as a one-line block sparkline."""
+    if not values:
+        return ""
+    low, high = min(values), max(values)
+    span = (high - low) or 1
+    return "".join(SPARK_CHARS[int((v - low) / span * (len(SPARK_CHARS) - 1))] for v in values)
+
+
+def _verdict_and_trend_md(data: dict) -> str:
+    """Top-of-report answer to: will this theme sell, and where is the market heading."""
+    from src.utils.scoring import theme_verdict
+
+    v = data.get("theme_verdict") or theme_verdict(data)
+    gt = data.get("sources", {}).get("google_trends", {})
+    stock = data.get("sources", {}).get("adobe_stock_tracker", {})
+    panel = (
+        f"BUY_NOW {v['buy_now']} · CONSIDER {v['consider']} · PASS {v['pass']} "
+        f"(demand {v['demand']}, niat beli {v['intent']})"
+        if v["panel_available"] else "belum tersedia"
+    )
+    lines = [
+        f"## Vonis Tema: **{v['label']}**",
+        "",
+        f"> {v['basis']}",
+        "",
+        f"- **Opportunity Score**: {v['score']} / 100",
+        f"- **Buyer panel**: {panel}",
+        f"- **Pembeli terkuat**: {', '.join(v['strongest_segments']) or '—'}",
+        f"- **Risiko**: {'; '.join(v['risks']) or '—'}",
+        f"- **Yang dibuat**: {v['make'] or '—'}",
+        "",
+        "## Tren Pasar (Google Trends 12 bulan)",
+        "",
+    ]
+    if gt.get("series"):
+        lines += [f"`{text_sparkline(gt['series'])}`", ""]
+    lines += [
+        f"- **Indeks sekarang**: {gt.get('trend_score', 0)} / 100 · **Momentum**: {gt.get('growth_percentage', 'n/a')}",
+        f"- **Puncak musim**: {gt.get('peak_month') or 'n/a'} · **Upload paling lambat**: {gt.get('upload_by_month') or 'n/a'}",
+        f"- **Pencarian naik**: {', '.join(gt.get('rising_queries', [])) or '—'}",
+        f"- **Supply Adobe Stock**: ~{int(stock.get('total_results', 0) or 0):,} aset ({stock.get('competition_level', 'n/a')})",
+        "",
+        "---",
+    ]
+    return "\n".join(lines)
+
+
 def export_report_to_markdown(data: dict, output_dir: str = "docs/reports") -> str:
     """Export the structured research data into a comprehensive Markdown report.
     
@@ -53,14 +104,16 @@ def export_report_to_markdown(data: dict, output_dir: str = "docs/reports") -> s
 
 ---
 
+{_verdict_and_trend_md(data)}
+
 ## 1. Ringkasan Eksekutif & Opportunity Score
 
 | Metrik | Nilai | Evaluasi |
 | :--- | :--- | :--- |
 | **Total Opportunity Score** | **{total_score} / 100** | **{rec_label}** |
-| Google Trends Velocity (40%) | {breakdown.get('trend_score', 0)} / 100 | Momentum lonjakan pencarian |
-| Market Buyer Demand (30%) | {breakdown.get('tavily_score', 0)} / 100 | Relevansi komersial & kebutuhan buyer |
-| Adobe Stock Gap Score (30%) | {breakdown.get('stock_gap_score', 0)} / 100 | Estimasi indeks aset: ~{breakdown.get('indexed_assets', 0):,} |
+| Google Trends Velocity ({breakdown.get('trend_weight', 0.4):.0%}) | {breakdown.get('trend_score', 0) if breakdown.get('trend_available', True) else 'N/A (tidak tersedia, bobot dialihkan)'} / 100 | Momentum lonjakan pencarian |
+| Market Buyer Demand ({breakdown.get('tavily_weight', 0.3):.0%}) | {breakdown.get('tavily_score', 0)} / 100 | Relevansi komersial & kebutuhan buyer |
+| Adobe Stock Gap Score ({breakdown.get('stock_gap_weight', 0.3):.0%}) | {breakdown.get('stock_gap_score', 0)} / 100 | Estimasi indeks aset: ~{breakdown.get('indexed_assets', 0):,} |
 
 ---
 

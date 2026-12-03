@@ -19,6 +19,8 @@ Cukup jalankan script launcher:
 - **`[k]`**: **Ketik Keyword** (Dialog input minimalis untuk menganalisis topik visual spesifik).
 - **`[g]`**: **Gen Nanobanana** (Meracik Master Prompt, Negative Prompt, dan 50 Tags dari riset aktif).
 - **`[h]`**: **Riwayat (DB)** (Viewer tabel database SQLite dengan navigasi keyboard).
+- **`[y]` / `[p]`**: **Salin tag / prompt** (Menyalin 50 tag atau master prompt ke clipboard).
+- **`[l]`**: **Log** (Menampilkan/menyembunyikan log proses).
 - **`[c]`**: **Clear Log** (Membersihkan panel aktivitas sistem).
 - **`[q]`**: **Keluar** (Menutup dashboard dengan rapi).
 

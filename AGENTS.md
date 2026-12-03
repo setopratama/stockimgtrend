@@ -99,6 +99,8 @@ Sistem menggunakan **Textual & Rich** di terminal untuk menghadirkan antarmuka v
 - **`[k]` (Ketik Keyword)**: Membuka modal popup input untuk menganalisis topik tertentu langsung di dalam TUI.
 - **`[g]` (Generate Nanobanana)**: Meracik Master Prompt Nanobanana dan tema kuat dari hasil riset yang sedang aktif.
 - **`[h]` (Riwayat SQLite)**: Membuka popup viewer database untuk melihat riwayat analisis terdahulu.
+- **`[y]` / `[p]` (Salin)**: Menyalin 50 tag / master prompt tema aktif ke clipboard.
+- **`[l]` (Log)**: Menampilkan/menyembunyikan panel log proses.
 - **`[c]` (Clear Log)**: Membersihkan log aktivitas.
 - **`[q]` (Quit)**: Keluar dari aplikasi TUI.
 

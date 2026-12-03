@@ -6,6 +6,7 @@ quality of the evidence and produces explicitly labelled commercial scenarios.
 
 import json
 import logging
+from src.utils.llm import parse_llm_json
 import os
 from typing import Any, Dict
 
@@ -109,7 +110,7 @@ Research JSON:
                     {"role": "user", "content": prompt},
                 ],
                 "temperature": 0.1,
-                "max_tokens": 2200,
+                "max_tokens": 8000,  # reasoning tokens count against this budget
                 "response_format": {"type": "json_object"},
                 "reasoning_effort": self.reasoning_effort,
             }
@@ -120,14 +121,7 @@ Research JSON:
                 request.pop("reasoning_effort", None)
                 request.pop("response_format", None)
                 response = self.client.chat.completions.create(**request)
-            raw = response.choices[0].message.content.strip()
-            if raw.startswith("```json"):
-                raw = raw[7:]
-            if raw.startswith("```"):
-                raw = raw[3:]
-            if raw.endswith("```"):
-                raw = raw[:-3]
-            parsed = json.loads(raw.strip())
+            parsed = parse_llm_json(response)
             if not isinstance(parsed, dict):
                 raise ValueError("verification response is not an object")
             parsed["status"] = "COMPLETED"

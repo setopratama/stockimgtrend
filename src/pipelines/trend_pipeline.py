@@ -9,6 +9,7 @@ AI Art Director reasoning, and Nanobanana Master Prompt testing.
 import os
 import json
 import logging
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, Any, Callable, Optional, List
 from src.agents.gtrends_agent import GoogleTrendsAgent
 from src.agents.tavily_intel_agent import TavilyIntelAgent
@@ -18,6 +19,7 @@ from src.agents.verification_agent import VerificationAgent
 from src.agents.platform_trends_agent import PlatformTrendsAgent
 from src.agents.buyer_panel_agent import BuyerPanelAgent
 from src.utils.exporter import export_report_to_markdown
+from src.utils.scoring import theme_verdict
 from src.utils.db import (
     save_research_to_db,
     update_nanobanana_prompt,
@@ -70,24 +72,35 @@ class TrendPipeline:
                 on_progress(stage, message, data)
             logger.info(f"[{stage}] {message}")
 
-        # Stage 1: Google Trends
-        report_step("GTRENDS", f"Menganalisis momentum Google Trends untuk '{keyword}'...", None)
-        gtrends_data = self.gtrends_agent.analyze_keyword(keyword)
-        report_step("GTRENDS_DONE", "Data Google Trends berhasil diperoleh.", gtrends_data)
-
-        # Stage 2: Tavily Market Intelligence
-        report_step("TAVILY", f"Mencari wawasan tren visual & kebutuhan pasar via Tavily API...", None)
-        tavily_data = self.tavily_agent.research_market_trends(keyword)
-        report_step("TAVILY_DONE", "Wawasan pasar & palet visual berhasil diperoleh.", tavily_data)
-
-        # Stage 3: Adobe Stock Tracker via Tavily
-        report_step("ADOBESTOCK", f"Memeriksa indeks Adobe Stock & celah pasar via Tavily cloud query...", None)
-        adobe_data = self.adobe_agent.inspect_adobe_stock_gap(keyword)
-        report_step("ADOBESTOCK_DONE", "Analisis kompetisi & content gap Adobe Stock selesai.", adobe_data)
-
-        report_step("PLATFORM_TRENDS", "Membandingkan Shutterstock Trends dan Pinterest Trends via Tavily Cloud...", None)
-        platform_trends = self.platform_trends_agent.research(keyword)
-        report_step("PLATFORM_TRENDS_DONE", "Sinyal dua platform visual tambahan berhasil dikumpulkan.", platform_trends)
+        # Stages 1-3 are independent network calls: run them concurrently.
+        stages = {
+            "GTRENDS": (self.gtrends_agent.analyze_keyword,
+                        f"Menganalisis momentum Google Trends untuk '{keyword}'...",
+                        "Data Google Trends berhasil diperoleh."),
+            "TAVILY": (self.tavily_agent.research_market_trends,
+                       "Mencari wawasan tren visual & kebutuhan pasar via Tavily API...",
+                       "Wawasan pasar & palet visual berhasil diperoleh."),
+            "ADOBESTOCK": (self.adobe_agent.inspect_adobe_stock_gap,
+                           "Memeriksa indeks Adobe Stock & celah pasar via Tavily cloud query...",
+                           "Analisis kompetisi & content gap Adobe Stock selesai."),
+            "PLATFORM_TRENDS": (self.platform_trends_agent.research,
+                                "Membandingkan Shutterstock Trends dan Pinterest Trends via Tavily Cloud...",
+                                "Sinyal dua platform visual tambahan berhasil dikumpulkan."),
+        }
+        collected: Dict[str, Any] = {}
+        with ThreadPoolExecutor(max_workers=len(stages)) as pool:
+            futures = {}
+            for stage, (fn, start_msg, _) in stages.items():
+                report_step(stage, start_msg, None)
+                futures[pool.submit(fn, keyword)] = stage
+            for future in as_completed(futures):
+                stage = futures[future]
+                collected[stage] = future.result()
+                report_step(f"{stage}_DONE", stages[stage][2], collected[stage])
+        gtrends_data = collected["GTRENDS"]
+        tavily_data = collected["TAVILY"]
+        adobe_data = collected["ADOBESTOCK"]
+        platform_trends = collected["PLATFORM_TRENDS"]
 
         # Stage 4: Synthesis & AI Creative Brief
         report_step("SYNTHESIS", f"Menghitung Opportunity Score & menghasilkan Creative Brief via OpenRouter...", None)
@@ -113,6 +126,7 @@ class TrendPipeline:
             f"Buyer panel {panel.get('status', 'UNKNOWN')}: {panel.get('buyer_count', 0)}/10 persona berhasil dianalisis.",
             panel
         )
+        result["theme_verdict"] = theme_verdict(result)
 
         # Stage 5: Export to Markdown
         exported_path = None

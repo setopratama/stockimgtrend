@@ -7,6 +7,7 @@ platform evidence, not as a full catalog audit.
 
 import logging
 import os
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List
 
 logger = logging.getLogger(__name__)
@@ -58,18 +59,22 @@ class PlatformTrendsAgent:
 
     def research(self, keyword: str) -> Dict[str, Any]:
         """Collect platform signals for the target keyword via Tavily only."""
-        shutterstock = self._search_platform(
-            keyword,
-            "Shutterstock",
-            "shutterstock.com",
-            f'site:shutterstock.com/id/trends "{keyword}" stock image trends demand growth results',
-        )
-        pinterest = self._search_platform(
-            keyword,
-            "Pinterest",
-            "trends.pinterest.com",
-            f'site:trends.pinterest.com "{keyword}" Pinterest Trends search interest',
-        )
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            ss_future = pool.submit(
+                self._search_platform,
+                keyword,
+                "Shutterstock",
+                "shutterstock.com",
+                f'site:shutterstock.com/id/trends "{keyword}" stock image trends demand growth results',
+            )
+            pin_future = pool.submit(
+                self._search_platform,
+                keyword,
+                "Pinterest",
+                "trends.pinterest.com",
+                f'site:trends.pinterest.com "{keyword}" Pinterest Trends search interest',
+            )
+            shutterstock, pinterest = ss_future.result(), pin_future.result()
         return {
             "method": "Tavily Cloud only; no local platform scraping",
             "sources": {

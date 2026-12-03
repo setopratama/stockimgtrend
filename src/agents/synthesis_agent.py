@@ -10,6 +10,7 @@ Multi-persona agent acting as:
 import os
 import json
 import logging
+from src.utils.llm import parse_llm_json
 from typing import Dict, Any, List
 from src.utils.scoring import calculate_opportunity_score
 
@@ -72,17 +73,9 @@ Keluarkan HANYA JSON array valid tanpa markdown (tanpa ```json):
                     {"role": "user", "content": prompt}
                 ],
                 temperature=0.7,
-                max_tokens=600
+                max_tokens=2000
             )
-            raw = response.choices[0].message.content.strip()
-            if raw.startswith("```json"):
-                raw = raw[7:]
-            if raw.startswith("```"):
-                raw = raw[3:]
-            if raw.endswith("```"):
-                raw = raw[:-3]
-            raw = raw.strip()
-            concepts = json.loads(raw)
+            concepts = parse_llm_json(response)
             if isinstance(concepts, list) and len(concepts) > 0:
                 return concepts[:count]
         except Exception as e:
@@ -142,17 +135,9 @@ Keluarkan HANYA format JSON list string tanpa markdown:
                     {"role": "user", "content": prompt}
                 ],
                 temperature=0.8,
-                max_tokens=300
+                max_tokens=1000
             )
-            raw = response.choices[0].message.content.strip()
-            if raw.startswith("```json"):
-                raw = raw[7:]
-            if raw.startswith("```"):
-                raw = raw[3:]
-            if raw.endswith("```"):
-                raw = raw[:-3]
-            raw = raw.strip()
-            niches = json.loads(raw)
+            niches = parse_llm_json(response)
             if isinstance(niches, list) and len(niches) > 0:
                 return [str(n).strip() for n in niches[:count]]
         except Exception as e:
@@ -175,13 +160,14 @@ Keluarkan HANYA format JSON list string tanpa markdown:
     ) -> Dict[str, Any]:
         """Combine all research metrics, compute opportunity scores, and produce a creative brief."""
         trend_score = gtrends_data.get("trend_score", 75.0)
+        trend_for_scoring = trend_score if gtrends_data.get("data_quality") == "normalized_index" else None
         tavily_score = tavily_data.get("tavily_score", 80.0)
         asset_count = adobe_data.get("total_results", 3000)
         platform_trends_data = platform_trends_data or {}
 
         # Compute quantitative Opportunity Score
         scoring_result = calculate_opportunity_score(
-            trend_score=trend_score,
+            trend_score=trend_for_scoring,
             tavily_score=tavily_score,
             asset_count=asset_count
         )
@@ -218,17 +204,9 @@ Buatlah Creative Brief komersial siap pakai dalam format JSON murni tanpa markdo
                     {"role": "user", "content": prompt}
                 ],
                 temperature=0.7,
-                max_tokens=1500
+                max_tokens=3000
             )
-            raw_text = response.choices[0].message.content.strip()
-            if raw_text.startswith("```json"):
-                raw_text = raw_text[7:]
-            if raw_text.startswith("```"):
-                raw_text = raw_text[3:]
-            if raw_text.endswith("```"):
-                raw_text = raw_text[:-3]
-            raw_text = raw_text.strip()
-            creative_brief = json.loads(raw_text)
+            creative_brief = parse_llm_json(response)
         except Exception as e:
             logger.warning(f"Error calling LLM for creative brief: {e}")
             creative_brief = {
@@ -287,17 +265,9 @@ Keluarkan HANYA JSON murni tanpa markdown (tanpa ```json):
                     {"role": "user", "content": prompt}
                 ],
                 temperature=0.7,
-                max_tokens=1200
+                max_tokens=2500
             )
-            raw = response.choices[0].message.content.strip()
-            if raw.startswith("```json"):
-                raw = raw[7:]
-            if raw.startswith("```"):
-                raw = raw[3:]
-            if raw.endswith("```"):
-                raw = raw[:-3]
-            raw = raw.strip()
-            return json.loads(raw)
+            return parse_llm_json(response)
         except Exception as e:
             logger.warning(f"Error generating nanobanana master prompt: {e}")
             tags = ", ".join(brief.get("keywords", [])[:45])
@@ -347,17 +317,9 @@ Berikan hasil audit profesional dalam format JSON murni tanpa markdown (tanpa ``
                     {"role": "user", "content": prompt}
                 ],
                 temperature=0.6,
-                max_tokens=600
+                max_tokens=2000
             )
-            raw = response.choices[0].message.content.strip()
-            if raw.startswith("```json"):
-                raw = raw[7:]
-            if raw.startswith("```"):
-                raw = raw[3:]
-            if raw.endswith("```"):
-                raw = raw[:-3]
-            raw = raw.strip()
-            return json.loads(raw)
+            return parse_llm_json(response)
         except Exception as e:
             logger.warning(f"Error auditing prompt via Art Director LLM: {e}")
             return {

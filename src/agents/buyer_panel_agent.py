@@ -2,6 +2,7 @@
 
 import json
 import logging
+from src.utils.llm import parse_llm_json
 import os
 from typing import Any, Dict
 
@@ -96,7 +97,7 @@ Research package:
                 {"role": "user", "content": prompt},
             ],
             "temperature": 0.15,
-            "max_tokens": 5000,
+            "max_tokens": 16000,  # reasoning tokens count against this budget
             "response_format": {"type": "json_object"},
             "reasoning_effort": self.reasoning_effort,
         }
@@ -107,14 +108,7 @@ Research package:
                 request.pop("reasoning_effort", None)
                 request.pop("response_format", None)
                 response = self.client.chat.completions.create(**request)
-            raw = response.choices[0].message.content.strip()
-            if raw.startswith("```json"):
-                raw = raw[7:]
-            if raw.startswith("```"):
-                raw = raw[3:]
-            if raw.endswith("```"):
-                raw = raw[:-3]
-            result = json.loads(raw.strip())
+            result = parse_llm_json(response)
             if not isinstance(result, dict):
                 raise ValueError("buyer panel response is not an object")
             result["status"] = "COMPLETED"
