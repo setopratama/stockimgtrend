@@ -23,6 +23,7 @@ from textual.containers import Container, Horizontal, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import DataTable, Footer, Input, Label, RichLog, Sparkline, Static
 
+from src.agents.synthesis_agent import TranslationError
 from src.pipelines.trend_pipeline import TrendPipeline
 from src.utils.db import list_recent_researches, update_buyer_panel
 from src.utils.scoring import theme_verdict
@@ -495,6 +496,9 @@ class StockImgTrendApp(App):
             # Prompt generation stays in this worker so the busy state covers it.
             result["nanobanana_master"] = self.pipeline.generate_nanobanana_master(result, on_progress=self._progress_cb())
             self.call_from_thread(self._show_result, result)
+        except TranslationError as exc:
+            self.call_from_thread(self.log_msg, f"[bold #eab308]Terjemahan gagal:[/] {escape(str(exc))}")
+            self.call_from_thread(self.notify, "Terjemahan keyword gagal. Submit ulang keyword.", severity="warning")
         except Exception as exc:
             self.call_from_thread(self.log_msg, f"[bold #ef4444]Pipeline error:[/] {escape(str(exc))}")
             self.call_from_thread(self.notify, f"Riset gagal: {exc}", severity="error")

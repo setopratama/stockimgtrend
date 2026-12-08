@@ -16,6 +16,10 @@ from src.utils.scoring import calculate_opportunity_score
 
 logger = logging.getLogger(__name__)
 
+
+class TranslationError(Exception):
+    """Keyword translation failed; the user should resubmit."""
+
 class SynthesisAgent:
     def __init__(self, api_key: str = None, model: str = None):
         self.api_key = api_key or os.getenv("OPENROUTER_API_KEY")
@@ -114,6 +118,40 @@ Keluarkan HANYA JSON array valid tanpa markdown (tanpa ```json):
                 "target_buyer": "ESG, Government, Sustainability Agencies"
             }
         ][:count]
+
+    def translate_keyword(self, keyword: str) -> str:
+        """Translate an Indonesian keyword into an English stock-photo search phrase.
+
+        Non-Indonesian input is returned unchanged. LLM failure raises TranslationError (no silent fallback).
+        """
+        prompt = f"""Deteksi bahasa keyword berikut: "{keyword}"
+Jika bahasa Indonesia (atau campuran Indonesia-Inggris), ubah menjadi frasa pencarian stock photo bahasa Inggris
+yang natural (2-5 kata) dengan istilah yang dipakai contributor Adobe Stock, bukan terjemahan harfiah.
+Jika sudah bahasa Inggris, kembalikan apa adanya.
+
+Keluarkan HANYA JSON tanpa markdown:
+{{"is_indonesian": true, "keyword_en": "english phrase"}}
+"""
+        try:
+            response = self.client.chat.completions.create(
+                model=self.model,
+                messages=[
+                    {"role": "system", "content": "Keluarkan HANYA JSON object murni."},
+                    {"role": "user", "content": prompt}
+                ],
+                temperature=0.2,
+                max_tokens=100
+            )
+            data = parse_llm_json(response)
+            translated = str(data.get("keyword_en", "")).strip()
+            if data.get("is_indonesian") is True and translated:
+                return translated
+            if data.get("is_indonesian") is False:
+                return keyword
+            raise ValueError(f"empty or invalid translation: {data!r}")
+        except Exception as e:
+            logger.warning(f"Keyword translation failed: {e}")
+            raise TranslationError(str(e)) from e
 
     def propose_market_niches(self, past_researches: List[Dict[str, Any]], count: int = 4) -> List[str]:
         """Proactively brainstorm fresh high-opportunity visual niches."""

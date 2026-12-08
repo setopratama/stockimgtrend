@@ -64,13 +64,24 @@ class TrendPipeline:
         self,
         keyword: str,
         on_progress: Optional[Callable[[str, str, Optional[Dict[str, Any]]], None]] = None,
-        auto_export: bool = True
+        auto_export: bool = True,
+        translate: bool = True
     ) -> Dict[str, Any]:
-        """Execute the full research pipeline for a target keyword."""
+        """Execute the full research pipeline for a target keyword.
+
+        Raises TranslationError if the keyword cannot be translated; callers should warn and let the user resubmit.
+        """
         def report_step(stage: str, message: str, data: Optional[Dict[str, Any]] = None):
             if on_progress:
                 on_progress(stage, message, data)
             logger.info(f"[{stage}] {message}")
+
+        # Stage 0: stock marketplaces index English metadata, so research Indonesian input in English.
+        keyword_input = keyword
+        if translate:
+            keyword = self.synthesis_agent.translate_keyword(keyword_input)
+        if keyword != keyword_input:
+            report_step("TRANSLATE", f"Keyword Indonesia diterjemahkan: '{keyword_input}' → '{keyword}'", {"keyword_input": keyword_input, "keyword": keyword})
 
         # Stages 1-3 are independent network calls: run them concurrently.
         stages = {
@@ -111,6 +122,8 @@ class TrendPipeline:
             adobe_data=adobe_data,
             platform_trends_data=platform_trends
         )
+        if keyword != keyword_input:
+            result["keyword_input"] = keyword_input
         report_step("SYNTHESIS_DONE", "Opportunity Score & Creative Brief berhasil dihitung.", result)
 
         # Optional second-model challenge: keeps score deterministic while auditing evidence.
@@ -231,7 +244,7 @@ class TrendPipeline:
         for idx, concept_meta in enumerate(conceptualized, 1):
             niche = concept_meta.get("commercial_concept_keyword")
             report_step("DISCOVERY_EVAL", f"[{idx}/{len(conceptualized)}] Menganalisis pasar: '{niche}'...", {"current": niche, "index": idx, "total": len(conceptualized)})
-            res = self.run(keyword=niche, on_progress=on_progress, auto_export=True)
+            res = self.run(keyword=niche, on_progress=on_progress, auto_export=True, translate=False)
             res["concept_meta"] = concept_meta
             results.append(res)
 

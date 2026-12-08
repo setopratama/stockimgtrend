@@ -26,6 +26,7 @@ Pipeline dijalankan melalui 4 agen terkoordinasi:
 
 ```mermaid
 flowchart TD
+    KW_IN[0. Keyword Translation Gate<br/>Input ID → EN via AI, hanya bila bahasa Indonesia] --> GT_KW[Riset keyword: Google Trends · Tavily · Adobe Stock]
     GT_LIVE[1. Google Trends Live Scan<br/>Daily & Realtime Spiking Events] --> KONSEP[2. AI Konseptor & Art Director<br/>Filter Sampah & Rumuskan Konsep Komersial]
     KONSEP --> TAV[3. Tavily Market Intel<br/>Validasi Kebutuhan Buyer Desain 2026]
     TAV --> AST[4. Adobe Stock Cloud Tracker<br/>Analisis Supply Gap via Tavily site-search]
@@ -33,6 +34,13 @@ flowchart TD
     NANO --> AUDIT[6. Senior Art Director Audit Gate<br/>Uji Rule of Thirds, IP Safety & Approval]
     AUDIT --> EXP[7. Save to SQLite & Export docs/reports/*.md]
 ```
+
+### 0. Keyword Translation Gate (`SynthesisAgent.translate_keyword`)
+- **Tugas**:
+  - Dijalankan di awal `TrendPipeline.run`, sebelum agen riset mana pun. AI mendeteksi bahasa keyword; jika bahasa Indonesia (atau campuran), keyword diterjemahkan ke frasa pencarian stock photo Inggris (2–5 kata, istilah contributor Adobe Stock, bukan terjemahan harfiah).
+  - Keyword Inggris tidak diubah. Jika panggilan LLM terjemahan gagal, riset dibatalkan dengan peringatan di TUI (tahap `TRANSLATE`) dan user diminta submit ulang; tidak ada fallback diam-diam ke keyword Indonesia. Auto Discovery melewati gate ini karena kandidatnya sudah berbahasa Inggris.
+  - Keyword hasil terjemahan dipakai untuk semua agen, SQLite, dan nama file laporan. Teks asli disimpan di `result["keyword_input"]` dan ditampilkan di laporan sebagai "Input Asli".
+- **Alasan**: metadata aset Adobe Stock berbahasa Inggris; keyword Indonesia memberi Gap Score palsu-tinggi dan data tren yang bias lokal.
 
 ### 1. Google Trends Discovery Agent (`agent_gtrends`)
 - **Tugas**:
@@ -96,7 +104,7 @@ Sistem menggunakan **Textual & Rich** di terminal untuk menghadirkan antarmuka v
 
 ### Shortcut Navigasi Keyboard (Hotkeys):
 - **`[a]` (Auto Discovery)**: Mesin otomatis mengecek riwayat SQLite, merumuskan 3 topik visual 2026 yang belum jenuh, menganalisis secara live, dan meracik Master Prompt Nanobanana.
-- **`[k]` (Ketik Keyword)**: Membuka modal popup input untuk menganalisis topik tertentu langsung di dalam TUI.
+- **`[k]` (Ketik Keyword)**: Membuka modal popup input untuk menganalisis topik tertentu langsung di dalam TUI. Keyword boleh bahasa Indonesia; otomatis diterjemahkan ke Inggris sebelum riset (log tahap `TRANSLATE`).
 - **`[g]` (Generate Nanobanana)**: Meracik Master Prompt Nanobanana dan tema kuat dari hasil riset yang sedang aktif.
 - **`[h]` (Riwayat SQLite)**: Membuka popup viewer database untuk melihat riwayat analisis terdahulu.
 - **`[y]` / `[p]` (Salin)**: Menyalin 50 tag / master prompt tema aktif ke clipboard.
@@ -112,6 +120,7 @@ Setiap analisa yang selesai diekspor ke folder `docs/reports/` dengan format nam
 `YYYY-MM-DD_<keyword_or_category>_report.md`
 
 ### Struktur Isi File Laporan `.md`:
+0. **Header**: tanggal, sumber data, dan "Input Asli" bila keyword diterjemahkan dari bahasa Indonesia.
 1. **Ringkasan Eksekutif & Opportunity Score**:
    - Total Skor Peluang (0–100) dan Rekomendasi (High / Moderate / Low).
    - Metrik perbandingan Google Trends vs Tavily vs Adobe Stock Gap.

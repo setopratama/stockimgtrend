@@ -100,7 +100,7 @@ def export_report_to_markdown(data: dict, output_dir: str = "docs/reports") -> s
     md_content = f"""# Laporan Riset Tren Visual: {topic}
 
 > Tanggal Pembuatan: **{datetime.now().strftime("%d %B %Y, %H:%M:%S")}**  
-> Sumber Data: Google Trends & Tavily Web Intelligence (Cloud Proxy Mode)
+> Sumber Data: Google Trends & Tavily Web Intelligence (Cloud Proxy Mode){f"  {chr(10)}> Input Asli: **{data['keyword_input']}**" if data.get('keyword_input') else ""}
 
 ---
 
